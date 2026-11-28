@@ -1551,3 +1551,46 @@ document.addEventListener('visibilitychange',()=>{
   };
 
 })();
+/* ===== FIX PORTADAS: BIBLIOTECA + BIBLIOTECA GENERAL + REPRODUCTOR ===== */
+(function(){
+  const pendingCovers=new Map();
+  function getCoverUrl(song){
+    if(!song||!song.cover_path)return Promise.resolve('');
+    if(song.coverUrl)return Promise.resolve(song.coverUrl);
+    if(pendingCovers.has(song.id))return pendingCovers.get(song.id);
+    const task=signedUrl('roleplay-covers',song.cover_path).then(url=>{song.coverUrl=url;return url;}).finally(()=>pendingCovers.delete(song.id));
+    pendingCovers.set(song.id,task);return task;
+  }
+  function applyCover(el,url){if(!el||!url)return;el.style.backgroundImage=`url(\"${url}\")`;el.style.backgroundSize='cover';el.style.backgroundPosition='center';el.textContent='';}
+  let observer;
+  function watchGrid(gridId){
+    const grid=$(gridId);if(!grid)return;
+    if(observer)observer.disconnect();
+    observer=new IntersectionObserver(entries=>entries.forEach(entry=>{
+      if(!entry.isIntersecting)return;observer.unobserve(entry.target);
+      const id=entry.target.dataset.songId;const song=songs.find(x=>x.id===id);if(!song)return;
+      getCoverUrl(song).then(url=>applyCover(entry.target,url)).catch(err=>console.warn('Portada canción:',err));
+    }),{root:null,rootMargin:'250px',threshold:0});
+    grid.querySelectorAll('.song-card').forEach(card=>{
+      const cover=card.querySelector('.song-cover');if(!cover)return;
+      const songId=card.dataset.songId||cover.dataset.songId;
+      if(songId)cover.dataset.songId=songId;
+      const song=songs.find(x=>x.id===cover.dataset.songId);if(!song||!song.cover_path)return;
+      if(song.coverUrl)applyCover(cover,song.coverUrl);else{cover.textContent='♫';observer.observe(cover);}
+    });
+  }
+  const oldRenderSongsFix=renderSongs;
+  renderSongs=function(){oldRenderSongsFix();watchGrid('song-grid');};
+  if(typeof renderGeneralLibrary==='function'){
+    const oldRenderGeneralFix=renderGeneralLibrary;
+    renderGeneralLibrary=function(){oldRenderGeneralFix();watchGrid('general-song-grid');};
+  }
+  // También asigna la portada al reproductor si se inicia la canción antes de que la tarjeta la cargue.
+  const oldPlaySongFix=playSong;
+  playSong=function(i){oldPlaySongFix(i);const song=songs[i];if(!song||!song.cover_path)return;getCoverUrl(song).then(url=>{
+    if(songs[currentIndex]?.id!==song.id)return;
+    applyCover($('player-cover'),url);applyCover($('full-cover'),url);
+    const mini=$('mini-cover');if(mini)applyCover(mini,url);
+    if('mediaSession'in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:song.title,artist:song.artist||'',album:'ROLEPLAY MUSIC',artwork:url?[{src:url,sizes:'512x512',type:'image/jpeg'}]:[]});
+  }).catch(err=>console.warn('No se pudo cargar portada del reproductor:',err));};
+})();
