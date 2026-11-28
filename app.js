@@ -1597,87 +1597,210 @@ document.addEventListener('visibilitychange',()=>{
 
 /* ===== FIX DEFINITIVO PORTADAS + CACHE URL TEMPORALES ===== */
 (function(){
-  // Mantener URLs firmadas en los objetos de canciones cuando se refresca la lista.
-  const rpmAudioSticky = window.__rpmAudioSticky || (window.__rpmAudioSticky = new Map());
-  const rpmCoverSticky = window.__rpmCoverSticky || (window.__rpmCoverSticky = new Map());
-  const rpmCoverPending = window.__rpmCoverPending || (window.__rpmCoverPending = new Map());
-  const rpmAudioPending = window.__rpmAudioPending || (window.__rpmAudioPending = new Map());
-  const TTL = 55 * 60 * 1000;
+  const coverRequests = new Map();
+  const coverObservers = new Map();
+  const audioRequests = new Map();
+  const audioSessionCache = new Map();
+  const COVER_TTL = 55*60*1000;
+  const AUDIO_TTL = 55*60*1000;
 
-  const oldRefreshSongs = refreshSongs;
-  refreshSongs = async function(){
-    const oldById = new Map(songs.map(s=>[s.id,s]));
-    await oldRefreshSongs();
-    songs.forEach(s=>{
-      const old=oldById.get(s.id);
-      if(old){ if(old.audioUrl)s.audioUrl=old.audioUrl; if(old.coverUrl)s.coverUrl=old.coverUrl; }
-      const a=rpmAudioSticky.get(s.id); if(a&&a.expires>Date.now())s.audioUrl=a.url;
-      const c=rpmCoverSticky.get(s.id); if(c&&c.expires>Date.now())s.coverUrl=c.url;
-    });
-    if(typeof renderGeneralLibrary==='function')renderGeneralLibrary();
-    if(typeof renderSongs==='function')renderSongs();
-  };
-
-  async function stickyCover(song){
-    if(!song?.cover_path)return '';
-    const cached=rpmCoverSticky.get(song.id);
-    if(cached&&cached.expires>Date.now()){song.coverUrl=cached.url;return cached.url;}
-    if(rpmCoverPending.has(song.id))return rpmCoverPending.get(song.id);
-    const req=signedUrl('roleplay-covers',song.cover_path).then(url=>{
-      rpmCoverSticky.set(song.id,{url,expires:Date.now()+TTL});song.coverUrl=url;return url;
-    }).finally(()=>rpmCoverPending.delete(song.id));
-    rpmCoverPending.set(song.id,req);return req;
+  function coverFor(song){
+    if(!song || !song.cover_path) return Promise.resolve('');
+    if(song.coverUrl) return Promise.resolve(song.coverUrl);
+    if(coverRequests.has(song.id)) return coverRequests.get(song.id);
+    const request=signedUrl('roleplay-covers',song.cover_path)
+      .then(url=>{song.coverUrl=url;return url;})
+      .finally(()=>coverRequests.delete(song.id));
+    coverRequests.set(song.id,request);
+    return request;
   }
-  async function stickyAudio(song,force=false){
-    if(!song?.audio_path)throw new Error('No se encuentra el archivo de audio.');
-    const cached=rpmAudioSticky.get(song.id);
-    if(!force&&cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return cached.url;}
-    if(!force&&rpmAudioPending.has(song.id))return rpmAudioPending.get(song.id);
-    const req=db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,3600).then(({data,error})=>{
-      if(error)throw error;const url=data.signedUrl;rpmAudioSticky.set(song.id,{url,expires:Date.now()+TTL});song.audioUrl=url;return url;
-    }).finally(()=>rpmAudioPending.delete(song.id));
-    rpmAudioPending.set(song.id,req);return req;
+  function paintCover(el,url){
+    if(!el||!url)return;
+    el.style.backgroundImage=`url("${url}")`;
+    el.style.backgroundSize='cover';
+    el.style.backgroundPosition='center';
+    el.style.backgroundRepeat='no-repeat';
+    el.textContent='';
+    el.dataset.coverLoaded='true';
   }
-  window.rpmFreshAudioUrl=stickyAudio;
-
-  // Observer independiente para cada biblioteca; nunca desconecta la otra.
-  const observers=new Map();
-  function apply(el,url){if(!el||!url)return;el.style.backgroundImage=`url("${url}")`;el.style.backgroundSize='cover';el.style.backgroundPosition='center';el.textContent='';}
-  function observeGrid(id){
-    const grid=$(id);if(!grid)return;
-    observers.get(id)?.disconnect();
-    const obs=new IntersectionObserver(entries=>entries.forEach(entry=>{
-      if(!entry.isIntersecting)return;obs.unobserve(entry.target);
-      const song=songs.find(s=>s.id===entry.target.dataset.songId);if(!song)return;
-      stickyCover(song).then(url=>apply(entry.target,url)).catch(err=>console.warn('Portada:',err));
-    }),{root:null,rootMargin:'300px',threshold:0});
-    observers.set(id,obs);
-    grid.querySelectorAll('.song-card').forEach(card=>{
-      const cover=card.querySelector('.song-cover');if(!cover)return;
-      const idSong=card.dataset.songId||cover.dataset.songId;
-      if(idSong)cover.dataset.songId=idSong;
-      const song=songs.find(s=>s.id===idSong);if(!song?.cover_path)return;
-      if(song.coverUrl)apply(cover,song.coverUrl);else{cover.textContent='♫';obs.observe(cover);}
+  function observeGrid(gridId, songList){
+    const grid=$(gridId);if(!grid)return;
+    let observer=coverObservers.get(gridId);
+    if(!observer){
+      observer=new IntersectionObserver(entries=>{
+        entries.forEach(entry=>{
+          if(!entry.isIntersecting)return;
+          const el=entry.target;observer.unobserve(el);
+          const song=songs.find(x=>x.id===el.dataset.songId);
+          if(!song)return;
+          coverFor(song).then(url=>paintCover(el,url)).catch(err=>{
+            console.error('Error cargando portada',song.title,song.cover_path,err);
+            el.textContent='♫';
+          });
+        });
+      },{root:null,rootMargin:'300px',threshold:0});
+      coverObservers.set(gridId,observer);
+    }
+    [...grid.querySelectorAll('.song-card')].forEach((card,index)=>{
+      const song=songList[index];
+      const el=card.querySelector('.song-cover');
+      if(!song||!el)return;
+      card.dataset.songId=song.id;
+      el.dataset.songId=song.id;
+      if(song.coverUrl)paintCover(el,song.coverUrl);
+      else if(song.cover_path){el.textContent='♫';observer.observe(el);}
+      else {el.textContent='♫';}
     });
   }
-  const renderSongsOld=renderSongs;
-  renderSongs=function(){renderSongsOld();observeGrid('song-grid');};
+  const previousRenderSongs=renderSongs;
+  renderSongs=function(){previousRenderSongs();const list=currentCampaignFilter?songs.filter(s=>s.campaign_id===currentCampaignFilter):songs;observeGrid('song-grid',list);};
   if(typeof renderGeneralLibrary==='function'){
-    const renderGeneralOld=renderGeneralLibrary;
-    renderGeneralLibrary=function(){renderGeneralOld();observeGrid('general-song-grid');};
+    const previousGeneral=renderGeneralLibrary;
+    renderGeneralLibrary=function(){previousGeneral();observeGrid('general-song-grid',songs);};
   }
 
-  // Al iniciar reproducción, reutilizar la URL temporal guardada y mantenerla en el objeto canción.
-  const playOld=playSong;
+  // Al abrir el reproductor, obtiene la portada aunque la tarjeta no haya entrado en pantalla.
+  const previousPlaySong=playSong;
   playSong=function(i){
-    const song=songs[i];if(!song)return;
-    const cache=rpmAudioSticky.get(song.id);
-    if(cache&&cache.expires>Date.now()+3*60*1000)song.audioUrl=cache.url;
-    if(song.cover_path)stickyCover(song).then(url=>{
-      if(songs[currentIndex]?.id===song.id){apply($('player-cover'),url);apply($('full-cover'),url);const mini=$('mini-cover');if(mini)apply(mini,url);}
-    }).catch(()=>{});
-    playOld(i);
+    previousPlaySong(i);
+    const song=songs[i];if(!song||!song.cover_path)return;
+    coverFor(song).then(url=>{
+      if(songs[currentIndex]?.id!==song.id)return;
+      paintCover($('player-cover'),url);paintCover($('full-cover'),url);
+      const mini=$('mini-cover');if(mini)paintCover(mini,url);
+    }).catch(err=>console.error('Portada del reproductor:',err));
   };
 
-  setTimeout(()=>{observeGrid('song-grid');observeGrid('general-song-grid');},250);
+  // Deduplica la obtención de URL firmada del audio y conserva la URL temporal en memoria.
+  const previousFreshAudio=window.rpmFreshAudioUrl;
+  if(typeof previousFreshAudio==='function'){
+    window.rpmFreshAudioUrl=async function(song,force=false){
+      if(!song?.audio_path)return '';
+      const cached=audioSessionCache.get(song.id);
+      if(!force&&cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return cached.url;}
+      if(audioRequests.has(song.id))return audioRequests.get(song.id);
+      const request=previousFreshAudio(song,force).then(url=>{
+        audioSessionCache.set(song.id,{url,expires:Date.now()+AUDIO_TTL});
+        song.audioUrl=url;return url;
+      }).finally(()=>audioRequests.delete(song.id));
+      audioRequests.set(song.id,request);return request;
+    };
+    const oldPlay=playSong;
+    playSong=function(i){
+      if(activeRoom)return oldPlay(i);
+      const song=songs[i];if(!song)return;
+      const cached=audioSessionCache.get(song.id);
+      if(cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return oldPlay(i);}
+      window.rpmFreshAudioUrl(song,false).then(()=>oldPlay(i)).catch(err=>{
+        console.error('No se pudo reutilizar/preparar URL de audio:',err);
+        toast('No se pudo cargar esta canción. Comprueba tu conexión e inténtalo de nuevo.',true);
+      });
+    };
+  }
+  // Reaplica el observador después de cargas/actualizaciones de catálogo.
+  setTimeout(()=>{observeGrid('song-grid',currentCampaignFilter?songs.filter(s=>s.campaign_id===currentCampaignFilter):songs);observeGrid('general-song-grid',songs);},300);
+})();
+
+
+/* ===== FIX FINAL: carga inicial de portadas sin interferencias entre grids ===== */
+(function(){
+  const urlPromises = new Map();
+  const observers = new Map();
+
+  function coverUrl(song){
+    if(!song || !song.cover_path) return Promise.resolve('');
+    if(song.coverUrl) return Promise.resolve(song.coverUrl);
+    if(urlPromises.has(song.id)) return urlPromises.get(song.id);
+    const p = signedUrl('roleplay-covers', song.cover_path)
+      .then(url => { song.coverUrl = url; return url; })
+      .finally(() => urlPromises.delete(song.id));
+    urlPromises.set(song.id,p);
+    return p;
+  }
+
+  function paint(el,url){
+    if(!el || !url) return;
+    el.style.backgroundImage = `url("${url}")`;
+    el.style.backgroundSize = 'cover';
+    el.style.backgroundPosition = 'center';
+    el.style.backgroundRepeat = 'no-repeat';
+    el.textContent = '';
+    el.dataset.coverLoaded = '1';
+  }
+
+  function observeGrid(gridId){
+    const grid=$(gridId);
+    if(!grid) return;
+    let io=observers.get(gridId);
+    if(!io){
+      io=new IntersectionObserver(entries=>{
+        for(const entry of entries){
+          if(!entry.isIntersecting) continue;
+          const el=entry.target;
+          io.unobserve(el);
+          const song=songs.find(s=>s.id===el.dataset.songId);
+          if(!song || !song.cover_path) continue;
+          coverUrl(song).then(url=>paint(el,url)).catch(err=>{
+            console.warn('[Portadas] Falló carga inicial:',song.title,err);
+            el.textContent='♫';
+            // Reintento cuando se vuelva a renderizar la biblioteca.
+            el.dataset.coverLoaded='error';
+          });
+        }
+      },{root:null,rootMargin:'350px 0px',threshold:0});
+      observers.set(gridId,io);
+    }
+
+    grid.querySelectorAll('.song-card').forEach(card=>{
+      const cover=card.querySelector('.song-cover');
+      if(!cover) return;
+      const id=card.dataset.songId || cover.dataset.songId;
+      if(!id) return;
+      cover.dataset.songId=id;
+      const song=songs.find(s=>s.id===id);
+      if(!song || !song.cover_path) { cover.textContent='♫'; return; }
+      if(song.coverUrl) paint(cover,song.coverUrl);
+      else if(cover.dataset.coverLoaded!=='1') {
+        cover.textContent='♫';
+        io.observe(cover);
+      }
+    });
+  }
+
+  // Cada biblioteca mantiene su propio IntersectionObserver.
+  const priorRenderSongs=renderSongs;
+  renderSongs=function(){
+    priorRenderSongs();
+    observeGrid('song-grid');
+  };
+  const priorRenderGeneral=renderGeneralLibrary;
+  renderGeneralLibrary=function(){
+    priorRenderGeneral();
+    observeGrid('general-song-grid');
+  };
+
+  // Inicializa también si la vista ya está montada cuando se ejecuta este parche.
+  function scan(){
+    observeGrid('song-grid');
+    observeGrid('general-song-grid');
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',scan,{once:true});
+  else scan();
+  setTimeout(scan,300);
+  setTimeout(scan,1200);
+
+  // Al abrir/reproducir una canción, pinta la portada en el reproductor.
+  const priorPlay=playSong;
+  playSong=function(i){
+    priorPlay(i);
+    const song=songs[i];
+    if(!song || !song.cover_path) return;
+    coverUrl(song).then(url=>{
+      if(songs[currentIndex]?.id!==song.id) return;
+      paint($('player-cover'),url);
+      paint($('full-cover'),url);
+      const mini=$('mini-cover');
+      if(mini) paint(mini,url);
+    }).catch(err=>console.warn('[Portadas] reproductor:',err));
+  };
 })();
