@@ -1,6 +1,10 @@
 const CONFIG=window.ROLEPLAY_MUSIC_CONFIG||{},sb=window.supabase,$=id=>document.getElementById(id),audio=$('audio-player');
-const R2_WORKER_BASE='https://roleplay-music-storage.davisete17.workers.dev';
-function r2FileUrl(path){if(!path||!String(path).startsWith('r2:'))return '';const key=String(path).slice(3).replace(/^\/+/, '');return R2_WORKER_BASE+'/'+key.split('/').map(encodeURIComponent).join('/');}
+const R2_WORKER='https://roleplay-music-storage.davisete17.workers.dev';
+function r2Key(path){return String(path||'').startsWith('r2:')?String(path).slice(3):null;}
+function mediaPublicUrl(path){const key=r2Key(path);return key?`${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`:'';}
+async function r2Upload(key,file){if(!session?.access_token)throw new Error('Tu sesión ha caducado. Vuelve a entrar.');const res=await fetch(`${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`,{method:'PUT',headers:{Authorization:`Bearer ${session.access_token}`,'Content-Type':file.type||'application/octet-stream'},body:file});if(!res.ok){const t=await res.text();throw new Error(`R2 (${res.status}): ${t||'No se pudo subir el archivo.'}`);}return `r2:${key}`;}
+async function r2Delete(path){const key=r2Key(path);if(!key)return;if(!session?.access_token)return;const res=await fetch(`${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`,{method:'DELETE',headers:{Authorization:`Bearer ${session.access_token}`}});if(!res.ok&&res.status!==404)console.warn('R2 delete failed',res.status,await res.text());}
+async function uploadMedia(bucket,file,key){if(!file)return null;return r2Upload(key,file);}
 
 let db=null,session=null,profile=null,songs=[],campaigns=[],currentIndex=-1,currentCampaignFilter=null,lyricLines=[],timedLyrics=[];
 const localVolume=Number(localStorage.getItem('roleplay_music_volume')??'0.8');
@@ -23,8 +27,7 @@ const SIGNED_URL_CACHE_TTL = 55 * 60 * 1000;
 
 async function signedUrl(bucket, path) {
   if (!path) return '';
-  const r2Url=r2FileUrl(path);
-  if(r2Url)return r2Url;
+  const r2url=mediaPublicUrl(path); if(r2url) return r2url;
 
   const key = `${bucket}:${path}`;
   const now = Date.now();
@@ -87,9 +90,7 @@ async function downloadSong(song,button){
  try{
    const ext=(String(song.audio_path).split('.').pop()||'mp3').split('?')[0].replace(/[^a-zA-Z0-9]/g,'')||'mp3';
    const filename=`${safeDownloadName(song.title)}${song.artist?' - '+safeDownloadName(song.artist):''}.${ext}`;
-   const r2Url=r2FileUrl(song.audio_path);
-   let downloadUrl=r2Url;
-   if(!r2Url){const {data,error}=await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,120,{download:filename});if(error)throw error;downloadUrl=data.signedUrl;}
+   let downloadUrl=mediaPublicUrl(song.audio_path);if(!downloadUrl){const {data,error}=await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,120,{download:filename});if(error)throw error;downloadUrl=data.signedUrl;}
    const response=await fetch(downloadUrl);
    if(!response.ok)throw new Error('No se pudo descargar el audio. Inténtalo de nuevo.');
    const blob=await response.blob();
@@ -141,7 +142,7 @@ function renderCampaigns(){const grid=$('campaign-grid');grid.innerHTML='';campa
 function populateCampaignSelect(){const select=$('song-campaign-id');const selected=select.value;select.innerHTML='<option value="">Sin campaña</option>'+campaigns.map(c=>`<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');if(campaigns.some(c=>c.id===selected))select.value=selected;}
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 $('show-campaign-form').onclick=()=>$('campaign-form').classList.toggle('hidden');
-$('campaign-form').onsubmit=async e=>{e.preventDefault();const name=$('campaign-name').value.trim(),file=$('campaign-cover').files[0];if(!name)return;let coverPath=null;const id=crypto.randomUUID();try{if(file){if(file.size>10*1024*1024)throw Error('La portada no puede superar 10 MB.');coverPath=`${session.user.id}/campaign-${id}.${file.name.split('.').pop().toLowerCase()}`;const {error}=await db.storage.from('roleplay-covers').upload(coverPath,file,{contentType:file.type});if(error)throw error;}const {error}=await db.from('campaigns').insert({name,description:$('campaign-description').value.trim()||null,cover_path:coverPath,created_by:session.user.id});if(error)throw error;e.target.reset();e.target.classList.add('hidden');await refreshCampaigns();toast('Campaña creada.');}catch(err){if(coverPath)await db.storage.from('roleplay-covers').remove([coverPath]);toast(err.message,true);}};
+$('campaign-form').onsubmit=async e=>{e.preventDefault();const name=$('campaign-name').value.trim(),file=$('campaign-cover').files[0];if(!name)return;let coverPath=null;const id=crypto.randomUUID();try{if(file){if(file.size>10*1024*1024)throw Error('La portada no puede superar 10 MB.');coverPath=await uploadMedia('roleplay-covers',file,`covers/${session.user.id}/campaign-${id}.${file.name.split('.').pop().toLowerCase()}`);}const {error}=await db.from('campaigns').insert({name,description:$('campaign-description').value.trim()||null,cover_path:coverPath,created_by:session.user.id});if(error)throw error;e.target.reset();e.target.classList.add('hidden');await refreshCampaigns();toast('Campaña creada.');}catch(err){if(coverPath)await r2Delete(coverPath);toast(err.message,true);}};
 let previewObjectUrl=null;
 $('convert-lyrics').onclick=()=>{const raw=$('lyrics-raw').value.trim();if(!raw)return toast('Pega primero la letra que quieres transformar.',true);const prepared=raw.replace(/\r/g,'').replace(/[ \t]+/g,' ').replace(/([.!?…])\s+/g,'$1\n').split('\n').map(line=>line.trim()).filter(Boolean).join('\n');$('song-lyrics').value=prepared;$('song-lyrics').dispatchEvent(new Event('input',{bubbles:true}));toast(`Letra preparada: ${prepared.split('\n').length} frases.`);};
 $('song-audio').onchange=()=>{const f=$('song-audio').files[0];stopLyricPreview();if(!f)return;previewObjectUrl=URL.createObjectURL(f);$('lyric-preview').src=previewObjectUrl;lyricLines=$('song-lyrics').value.split('\n').map(x=>x.trim()).filter(Boolean);timedLyrics=[];renderTimingList();};
@@ -149,8 +150,8 @@ $('song-lyrics').oninput=()=>{lyricLines=$('song-lyrics').value.split('\n').map(
 $('mark-lyric').onclick=()=>{lyricLines=$('song-lyrics').value.split('\n').map(x=>x.trim()).filter(Boolean);const next=lyricLines[timedLyrics.length];if(!next)return toast('No quedan líneas por marcar.');const t=$('lyric-preview').currentTime;if(timedLyrics.length&&t<=timedLyrics[timedLyrics.length-1].time)return toast('Avanza un poco la canción antes de marcar la siguiente línea.',true);timedLyrics.push({time:Number(t.toFixed(2)),text:next});renderTimingList();};
 $('reset-lyric-times').onclick=()=>{timedLyrics=[];renderTimingList();};
 function renderTimingList(){$('lyric-timing-list').innerHTML=timedLyrics.length?timedLyrics.map((l,i)=>`<div><span>${fmt(l.time)}</span><span>${escapeHtml(l.text)}</span><button type="button" data-remove-line="${i}">×</button></div>`).join(''):'Aún no hay líneas marcadas.';document.querySelectorAll('[data-remove-line]').forEach(b=>b.onclick=()=>{timedLyrics.splice(Number(b.dataset.removeLine),1);renderTimingList();});}
-$('song-form').onsubmit=async e=>{e.preventDefault();stopLyricPreview();const af=$('song-audio').files[0],cf=$('song-cover').files[0];if(!af)return toast('Selecciona un audio.',true);if(af.size>50*1024*1024||cf&&cf.size>10*1024*1024)return toast('Audio máximo 50 MB y portada máximo 10 MB.',true);const btn=e.submitter;btn.disabled=true;const id=crypto.randomUUID(),ext=f=>(f.name.split('.').pop()||'bin').toLowerCase().replace(/[^a-z0-9]/g,'')||'bin',ap=`${session.user.id}/${id}.${ext(af)}`;let cp=null;try{let r=await db.storage.from('roleplay-audio').upload(ap,af,{contentType:af.type||'audio/mpeg'});if(r.error)throw r.error;if(cf){cp=`${session.user.id}/${id}.${ext(cf)}`;r=await db.storage.from('roleplay-covers').upload(cp,cf,{contentType:cf.type});if(r.error)throw r.error;}const campaignId=$('song-campaign-id').value||null;const {error}=await db.from('songs').insert({title:$('song-title').value.trim(),artist:$('song-artist').value.trim()||null,campaign:campaigns.find(c=>c.id===campaignId)?.name||null,campaign_id:campaignId,description:$('song-description').value.trim()||null,lyrics:$('song-lyrics').value||null,lyrics_timed:timedLyrics,audio_path:ap,cover_path:cp,created_by:session.user.id});if(error)throw error;e.target.reset();timedLyrics=[];lyricLines=[];$('lyrics-raw').value='';stopLyricPreview();renderTimingList();await loadAll();showView('library');currentCampaignFilter=campaignId;renderSongs();toast('¡Canción subida a la biblioteca!');}catch(err){await db.storage.from('roleplay-audio').remove([ap]);if(cp)await db.storage.from('roleplay-covers').remove([cp]);toast(err.message,true);}finally{btn.disabled=false;}};
-async function deleteSong(s){if(!canEditSong(s))return toast('Solo puedes eliminar canciones que hayas subido tú.',true);if(!confirm(`¿Eliminar "${s.title}"? Esta acción no se puede deshacer.`))return;try{const {error}=await db.from('songs').delete().eq('id',s.id);if(error)throw error;await db.storage.from('roleplay-audio').remove([s.audio_path]);if(s.cover_path)await db.storage.from('roleplay-covers').remove([s.cover_path]);adminCloseModal();await loadAll();toast('Canción eliminada.');}catch(err){toast(err.message,true);}}
+$('song-form').onsubmit=async e=>{e.preventDefault();stopLyricPreview();const af=$('song-audio').files[0],cf=$('song-cover').files[0];if(!af)return toast('Selecciona un audio.',true);if(af.size>50*1024*1024||cf&&cf.size>10*1024*1024)return toast('Audio máximo 50 MB y portada máximo 10 MB.',true);const btn=e.submitter;btn.disabled=true;const id=crypto.randomUUID(),ext=f=>(f.name.split('.').pop()||'bin').toLowerCase().replace(/[^a-z0-9]/g,'')||'bin',ap=`r2:songs/${session.user.id}/${id}.${ext(af)}`;let cp=null;try{await uploadMedia('roleplay-audio',af,r2Key(ap));if(cf){cp=await uploadMedia('roleplay-covers',cf,`covers/${session.user.id}/${id}.${ext(cf)}`);}const campaignId=$('song-campaign-id').value||null;const {error}=await db.from('songs').insert({title:$('song-title').value.trim(),artist:$('song-artist').value.trim()||null,campaign:campaigns.find(c=>c.id===campaignId)?.name||null,campaign_id:campaignId,description:$('song-description').value.trim()||null,lyrics:$('song-lyrics').value||null,lyrics_timed:timedLyrics,audio_path:ap,cover_path:cp,created_by:session.user.id});if(error)throw error;e.target.reset();timedLyrics=[];lyricLines=[];$('lyrics-raw').value='';stopLyricPreview();renderTimingList();await loadAll();showView('library');currentCampaignFilter=campaignId;renderSongs();toast('¡Canción subida a la biblioteca!');}catch(err){await r2Delete(ap);if(cp)await r2Delete(cp);toast(err.message,true);}finally{btn.disabled=false;}};
+async function deleteSong(s){if(!canEditSong(s))return toast('Solo puedes eliminar canciones que hayas subido tú.',true);if(!confirm(`¿Eliminar "${s.title}"? Esta acción no se puede deshacer.`))return;try{const {error}=await db.from('songs').delete().eq('id',s.id);if(error)throw error;if(r2Key(s.audio_path))await r2Delete(s.audio_path);else await db.storage.from('roleplay-audio').remove([s.audio_path]);if(s.cover_path){if(r2Key(s.cover_path))await r2Delete(s.cover_path);else await db.storage.from('roleplay-covers').remove([s.cover_path]);}adminCloseModal();await loadAll();toast('Canción eliminada.');}catch(err){toast(err.message,true);}}
 function playSong(i){if(i<0||i>=songs.length)return;if(activeRoom){const roomSong=songs[i];if(roomSong)return roomSelectSong(roomSong,true);return;}currentIndex=i;const s=songs[i];updateFullPlayerDescription(s);audio.src=s.audioUrl;audio.volume=Number($('volume').value);audio.play().catch(()=>toast('Pulsa reproducir para iniciar.'));$('player-title').textContent=s.title;$('player-artist').textContent=[s.artist,campaigns.find(c=>c.id===s.campaign_id)?.name].filter(Boolean).join(' · ')||'Canción de rol';$('player-cover').style.backgroundImage=s.coverUrl?`url("${s.coverUrl}")`:'';$('player-cover').textContent=s.coverUrl?'':'♫';$('full-title').textContent=s.title;$('full-artist').textContent=[s.artist,campaigns.find(c=>c.id===s.campaign_id)?.name].filter(Boolean).join(' · ')||'Canción de rol';$('full-cover').style.backgroundImage=s.coverUrl?`url("${s.coverUrl}")`:'';$('full-cover').textContent=s.coverUrl?'':'♫';renderKaraoke();}
 function fmt(n){if(!Number.isFinite(n))return'0:00';return`${Math.floor(n/60)}:${String(Math.floor(n%60)).padStart(2,'0')}`;}
 function setVolume(v){const n=Math.max(0,Math.min(1,Number(v)));audio.volume=n;$('volume').value=n;$('full-volume').value=n;localStorage.setItem('roleplay_music_volume',String(n));}
@@ -465,16 +466,16 @@ function editSongAdmin(s){
   try{
    let timed=JSON.parse($('ae-timed').value||'[]');if(!Array.isArray(timed))throw Error('Las marcas karaoke deben ser una lista JSON.');
    const cf=$('ae-cover').files[0],af=$('ae-audio').files[0],id=crypto.randomUUID();
-   if(cf){if(cf.size>10*1024*1024)throw Error('La portada supera 10 MB.');newCover=`${session.user.id}/song-cover-${id}.${cf.name.split('.').pop().toLowerCase()}`;let up=await db.storage.from('roleplay-covers').upload(newCover,cf,{contentType:cf.type});if(up.error)throw up.error;}
-   if(af){if(af.size>50*1024*1024)throw Error('El audio supera 50 MB.');newAudio=`${session.user.id}/song-audio-${id}.${af.name.split('.').pop().toLowerCase()}`;let up=await db.storage.from('roleplay-audio').upload(newAudio,af,{contentType:af.type||'audio/mpeg'});if(up.error)throw up.error;}
+   if(cf){if(cf.size>10*1024*1024)throw Error('La portada supera 10 MB.');newCover=await uploadMedia('roleplay-covers',cf,`covers/${session.user.id}/song-cover-${id}.${cf.name.split('.').pop().toLowerCase()}`);}
+   if(af){if(af.size>50*1024*1024)throw Error('El audio supera 50 MB.');newAudio=await uploadMedia('roleplay-audio',af,`songs/${session.user.id}/song-audio-${id}.${af.name.split('.').pop().toLowerCase()}`);}
    const campId=$('ae-campaign').value||null,camp=campaigns.find(c=>c.id===campId);
    const patch={title:$('ae-title').value.trim(),artist:$('ae-artist').value.trim()||null,campaign:camp?.name||null,campaign_id:campId,description:$('ae-description').value.trim()||null,lyrics:$('ae-lyrics').value,lyrics_timed:timed};
    if(newCover)patch.cover_path=newCover;if(newAudio)patch.audio_path=newAudio;
    const {error}=await db.from('songs').update(patch).eq('id',s.id);if(error)throw error;
-   if(newCover&&s.cover_path)await db.storage.from('roleplay-covers').remove([s.cover_path]);
-   if(newAudio&&s.audio_path)await db.storage.from('roleplay-audio').remove([s.audio_path]);
+   if(newCover&&s.cover_path){if(r2Key(s.cover_path))await r2Delete(s.cover_path);else await db.storage.from('roleplay-covers').remove([s.cover_path]);}
+   if(newAudio&&s.audio_path){if(r2Key(s.audio_path))await r2Delete(s.audio_path);else await db.storage.from('roleplay-audio').remove([s.audio_path]);}
    adminCloseModal();await loadAll();toast('Canción actualizada.');
-  }catch(err){if(newCover)await db.storage.from('roleplay-covers').remove([newCover]);if(newAudio)await db.storage.from('roleplay-audio').remove([newAudio]);toast(err.message||'No se pudo guardar.',true);}
+  }catch(err){if(newCover)await r2Delete(newCover);if(newAudio)await r2Delete(newAudio);toast(err.message||'No se pudo guardar.',true);}
   finally{btn.disabled=false;}
  };
 }
@@ -485,11 +486,11 @@ function renderAdminCampaigns(){
 }
 function editCampaignAdmin(c){
  adminOpenModal('Editar campaña',`<form id="admin-campaign-edit" class="admin-edit-form"><label>Nombre<input id="ac-name" maxlength="90" required value="${escapeHtml(c.name)}"></label><label>Descripción<textarea id="ac-description" rows="3">${escapeHtml(c.description||'')}</textarea></label><label>Reemplazar portada (opcional)<input id="ac-cover" type="file" accept="image/png,image/jpeg,image/webp"></label><div class="admin-modal-actions"><button type="button" class="secondary-button" id="ac-cancel">Cancelar</button><button class="primary-button" type="submit">Guardar cambios</button></div></form>`);
- $('ac-cancel').onclick=adminCloseModal;$('admin-campaign-edit').onsubmit=async e=>{e.preventDefault();const btn=e.submitter;btn.disabled=true;let path=null;try{const file=$('ac-cover').files[0];if(file){if(file.size>10*1024*1024)throw Error('La portada supera 10 MB.');path=`${session.user.id}/admin-campaign-${crypto.randomUUID()}.${file.name.split('.').pop().toLowerCase()}`;const up=await db.storage.from('roleplay-covers').upload(path,file,{contentType:file.type});if(up.error)throw up.error;}const patch={name:$('ac-name').value.trim(),description:$('ac-description').value.trim()||null};if(path)patch.cover_path=path;const {error}=await db.from('campaigns').update(patch).eq('id',c.id);if(error)throw error;if(path&&c.cover_path)await db.storage.from('roleplay-covers').remove([c.cover_path]);adminCloseModal();await loadAll();toast('Campaña actualizada.');}catch(err){if(path)await db.storage.from('roleplay-covers').remove([path]);toast(err.message,true);}finally{btn.disabled=false;}};
+ $('ac-cancel').onclick=adminCloseModal;$('admin-campaign-edit').onsubmit=async e=>{e.preventDefault();const btn=e.submitter;btn.disabled=true;let path=null;try{const file=$('ac-cover').files[0];if(file){if(file.size>10*1024*1024)throw Error('La portada supera 10 MB.');path=await uploadMedia('roleplay-covers',file,`covers/${session.user.id}/admin-campaign-${crypto.randomUUID()}.${file.name.split('.').pop().toLowerCase()}`);}const patch={name:$('ac-name').value.trim(),description:$('ac-description').value.trim()||null};if(path)patch.cover_path=path;const {error}=await db.from('campaigns').update(patch).eq('id',c.id);if(error)throw error;if(path&&c.cover_path){if(r2Key(c.cover_path))await r2Delete(c.cover_path);else await db.storage.from('roleplay-covers').remove([c.cover_path]);}adminCloseModal();await loadAll();toast('Campaña actualizada.');}catch(err){if(path)await r2Delete(path);toast(err.message,true);}finally{btn.disabled=false;}};
 }
 async function deleteCampaignAdmin(c){
  if(!confirm(`¿Eliminar la campaña "${c.name}"? Las canciones se conservarán, pero quedarán sin campaña.`))return;
- try{const {error}=await db.from('campaigns').delete().eq('id',c.id);if(error)throw error;if(c.cover_path)await db.storage.from('roleplay-covers').remove([c.cover_path]);await loadAll();toast('Campaña eliminada.');}catch(e){toast(e.message,true);}
+ try{const {error}=await db.from('campaigns').delete().eq('id',c.id);if(error)throw error;if(c.cover_path){if(r2Key(c.cover_path))await r2Delete(c.cover_path);else await db.storage.from('roleplay-covers').remove([c.cover_path]);}await loadAll();toast('Campaña eliminada.');}catch(e){toast(e.message,true);}
 }
 function renderAdminUsers(){
  const q=($('admin-user-search')?.value||'').toLowerCase(),box=$('admin-users-list');if(!box)return;box.innerHTML='';
@@ -823,8 +824,7 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
   const audioUrlCache = new Map();
   async function freshAudioUrl(song, force=false){
     if(!song?.audio_path) throw new Error('No se encuentra el archivo de audio.');
-    const r2Url=r2FileUrl(song.audio_path);
-    if(r2Url){song.audioUrl=r2Url;audioUrlCache.set(song.id,{url:r2Url,expiresAt:Date.now()+24*60*60*1000});return r2Url;}
+    const direct=mediaPublicUrl(song.audio_path);if(direct){song.audioUrl=direct;return direct;}
     const cached = audioUrlCache.get(song.id);
     if(!force && cached && cached.expiresAt > Date.now() + 3*60*1000) return cached.url;
     const {data,error} = await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path, 3600);
