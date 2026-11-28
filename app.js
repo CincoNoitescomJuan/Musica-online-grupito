@@ -1,4 +1,7 @@
 const CONFIG=window.ROLEPLAY_MUSIC_CONFIG||{},sb=window.supabase,$=id=>document.getElementById(id),audio=$('audio-player');
+const R2_WORKER_BASE='https://roleplay-music-storage.davisete17.workers.dev';
+function r2FileUrl(path){if(!path||!String(path).startsWith('r2:'))return '';const key=String(path).slice(3).replace(/^\/+/, '');return R2_WORKER_BASE+'/'+key.split('/').map(encodeURIComponent).join('/');}
+
 let db=null,session=null,profile=null,songs=[],campaigns=[],currentIndex=-1,currentCampaignFilter=null,lyricLines=[],timedLyrics=[];
 const localVolume=Number(localStorage.getItem('roleplay_music_volume')??'0.8');
 function toast(m,e=false){const x=$('toast');x.textContent=m;x.classList.remove('hidden','error');if(e)x.classList.add('error');clearTimeout(toast.t);toast.t=setTimeout(()=>x.classList.add('hidden'),4500);}
@@ -20,6 +23,8 @@ const SIGNED_URL_CACHE_TTL = 55 * 60 * 1000;
 
 async function signedUrl(bucket, path) {
   if (!path) return '';
+  const r2Url=r2FileUrl(path);
+  if(r2Url)return r2Url;
 
   const key = `${bucket}:${path}`;
   const now = Date.now();
@@ -82,9 +87,10 @@ async function downloadSong(song,button){
  try{
    const ext=(String(song.audio_path).split('.').pop()||'mp3').split('?')[0].replace(/[^a-zA-Z0-9]/g,'')||'mp3';
    const filename=`${safeDownloadName(song.title)}${song.artist?' - '+safeDownloadName(song.artist):''}.${ext}`;
-   const {data,error}=await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,120,{download:filename});
-   if(error)throw error;
-   const response=await fetch(data.signedUrl);
+   const r2Url=r2FileUrl(song.audio_path);
+   let downloadUrl=r2Url;
+   if(!r2Url){const {data,error}=await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,120,{download:filename});if(error)throw error;downloadUrl=data.signedUrl;}
+   const response=await fetch(downloadUrl);
    if(!response.ok)throw new Error('No se pudo descargar el audio. Inténtalo de nuevo.');
    const blob=await response.blob();
    const objectUrl=URL.createObjectURL(blob);
@@ -817,6 +823,8 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
   const audioUrlCache = new Map();
   async function freshAudioUrl(song, force=false){
     if(!song?.audio_path) throw new Error('No se encuentra el archivo de audio.');
+    const r2Url=r2FileUrl(song.audio_path);
+    if(r2Url){song.audioUrl=r2Url;audioUrlCache.set(song.id,{url:r2Url,expiresAt:Date.now()+24*60*60*1000});return r2Url;}
     const cached = audioUrlCache.get(song.id);
     if(!force && cached && cached.expiresAt > Date.now() + 3*60*1000) return cached.url;
     const {data,error} = await db.storage.from('roleplay-audio').createSignedUrl(song.audio_path, 3600);
@@ -1593,214 +1601,4 @@ document.addEventListener('visibilitychange',()=>{
     const mini=$('mini-cover');if(mini)applyCover(mini,url);
     if('mediaSession'in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:song.title,artist:song.artist||'',album:'ROLEPLAY MUSIC',artwork:url?[{src:url,sizes:'512x512',type:'image/jpeg'}]:[]});
   }).catch(err=>console.warn('No se pudo cargar portada del reproductor:',err));};
-})();
-
-/* ===== FIX DEFINITIVO PORTADAS + CACHE URL TEMPORALES ===== */
-(function(){
-  const coverRequests = new Map();
-  const coverObservers = new Map();
-  const audioRequests = new Map();
-  const audioSessionCache = new Map();
-  const COVER_TTL = 55*60*1000;
-  const AUDIO_TTL = 55*60*1000;
-
-  function coverFor(song){
-    if(!song || !song.cover_path) return Promise.resolve('');
-    if(song.coverUrl) return Promise.resolve(song.coverUrl);
-    if(coverRequests.has(song.id)) return coverRequests.get(song.id);
-    const request=signedUrl('roleplay-covers',song.cover_path)
-      .then(url=>{song.coverUrl=url;return url;})
-      .finally(()=>coverRequests.delete(song.id));
-    coverRequests.set(song.id,request);
-    return request;
-  }
-  function paintCover(el,url){
-    if(!el||!url)return;
-    el.style.backgroundImage=`url("${url}")`;
-    el.style.backgroundSize='cover';
-    el.style.backgroundPosition='center';
-    el.style.backgroundRepeat='no-repeat';
-    el.textContent='';
-    el.dataset.coverLoaded='true';
-  }
-  function observeGrid(gridId, songList){
-    const grid=$(gridId);if(!grid)return;
-    let observer=coverObservers.get(gridId);
-    if(!observer){
-      observer=new IntersectionObserver(entries=>{
-        entries.forEach(entry=>{
-          if(!entry.isIntersecting)return;
-          const el=entry.target;observer.unobserve(el);
-          const song=songs.find(x=>x.id===el.dataset.songId);
-          if(!song)return;
-          coverFor(song).then(url=>paintCover(el,url)).catch(err=>{
-            console.error('Error cargando portada',song.title,song.cover_path,err);
-            el.textContent='♫';
-          });
-        });
-      },{root:null,rootMargin:'300px',threshold:0});
-      coverObservers.set(gridId,observer);
-    }
-    [...grid.querySelectorAll('.song-card')].forEach((card,index)=>{
-      const song=songList[index];
-      const el=card.querySelector('.song-cover');
-      if(!song||!el)return;
-      card.dataset.songId=song.id;
-      el.dataset.songId=song.id;
-      if(song.coverUrl)paintCover(el,song.coverUrl);
-      else if(song.cover_path){el.textContent='♫';observer.observe(el);}
-      else {el.textContent='♫';}
-    });
-  }
-  const previousRenderSongs=renderSongs;
-  renderSongs=function(){previousRenderSongs();const list=currentCampaignFilter?songs.filter(s=>s.campaign_id===currentCampaignFilter):songs;observeGrid('song-grid',list);};
-  if(typeof renderGeneralLibrary==='function'){
-    const previousGeneral=renderGeneralLibrary;
-    renderGeneralLibrary=function(){previousGeneral();observeGrid('general-song-grid',songs);};
-  }
-
-  // Al abrir el reproductor, obtiene la portada aunque la tarjeta no haya entrado en pantalla.
-  const previousPlaySong=playSong;
-  playSong=function(i){
-    previousPlaySong(i);
-    const song=songs[i];if(!song||!song.cover_path)return;
-    coverFor(song).then(url=>{
-      if(songs[currentIndex]?.id!==song.id)return;
-      paintCover($('player-cover'),url);paintCover($('full-cover'),url);
-      const mini=$('mini-cover');if(mini)paintCover(mini,url);
-    }).catch(err=>console.error('Portada del reproductor:',err));
-  };
-
-  // Deduplica la obtención de URL firmada del audio y conserva la URL temporal en memoria.
-  const previousFreshAudio=window.rpmFreshAudioUrl;
-  if(typeof previousFreshAudio==='function'){
-    window.rpmFreshAudioUrl=async function(song,force=false){
-      if(!song?.audio_path)return '';
-      const cached=audioSessionCache.get(song.id);
-      if(!force&&cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return cached.url;}
-      if(audioRequests.has(song.id))return audioRequests.get(song.id);
-      const request=previousFreshAudio(song,force).then(url=>{
-        audioSessionCache.set(song.id,{url,expires:Date.now()+AUDIO_TTL});
-        song.audioUrl=url;return url;
-      }).finally(()=>audioRequests.delete(song.id));
-      audioRequests.set(song.id,request);return request;
-    };
-    const oldPlay=playSong;
-    playSong=function(i){
-      if(activeRoom)return oldPlay(i);
-      const song=songs[i];if(!song)return;
-      const cached=audioSessionCache.get(song.id);
-      if(cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return oldPlay(i);}
-      window.rpmFreshAudioUrl(song,false).then(()=>oldPlay(i)).catch(err=>{
-        console.error('No se pudo reutilizar/preparar URL de audio:',err);
-        toast('No se pudo cargar esta canción. Comprueba tu conexión e inténtalo de nuevo.',true);
-      });
-    };
-  }
-  // Reaplica el observador después de cargas/actualizaciones de catálogo.
-  setTimeout(()=>{observeGrid('song-grid',currentCampaignFilter?songs.filter(s=>s.campaign_id===currentCampaignFilter):songs);observeGrid('general-song-grid',songs);},300);
-})();
-
-
-/* ===== FIX FINAL: carga inicial de portadas sin interferencias entre grids ===== */
-(function(){
-  const urlPromises = new Map();
-  const observers = new Map();
-
-  function coverUrl(song){
-    if(!song || !song.cover_path) return Promise.resolve('');
-    if(song.coverUrl) return Promise.resolve(song.coverUrl);
-    if(urlPromises.has(song.id)) return urlPromises.get(song.id);
-    const p = signedUrl('roleplay-covers', song.cover_path)
-      .then(url => { song.coverUrl = url; return url; })
-      .finally(() => urlPromises.delete(song.id));
-    urlPromises.set(song.id,p);
-    return p;
-  }
-
-  function paint(el,url){
-    if(!el || !url) return;
-    el.style.backgroundImage = `url("${url}")`;
-    el.style.backgroundSize = 'cover';
-    el.style.backgroundPosition = 'center';
-    el.style.backgroundRepeat = 'no-repeat';
-    el.textContent = '';
-    el.dataset.coverLoaded = '1';
-  }
-
-  function observeGrid(gridId){
-    const grid=$(gridId);
-    if(!grid) return;
-    let io=observers.get(gridId);
-    if(!io){
-      io=new IntersectionObserver(entries=>{
-        for(const entry of entries){
-          if(!entry.isIntersecting) continue;
-          const el=entry.target;
-          io.unobserve(el);
-          const song=songs.find(s=>s.id===el.dataset.songId);
-          if(!song || !song.cover_path) continue;
-          coverUrl(song).then(url=>paint(el,url)).catch(err=>{
-            console.warn('[Portadas] Falló carga inicial:',song.title,err);
-            el.textContent='♫';
-            // Reintento cuando se vuelva a renderizar la biblioteca.
-            el.dataset.coverLoaded='error';
-          });
-        }
-      },{root:null,rootMargin:'350px 0px',threshold:0});
-      observers.set(gridId,io);
-    }
-
-    grid.querySelectorAll('.song-card').forEach(card=>{
-      const cover=card.querySelector('.song-cover');
-      if(!cover) return;
-      const id=card.dataset.songId || cover.dataset.songId;
-      if(!id) return;
-      cover.dataset.songId=id;
-      const song=songs.find(s=>s.id===id);
-      if(!song || !song.cover_path) { cover.textContent='♫'; return; }
-      if(song.coverUrl) paint(cover,song.coverUrl);
-      else if(cover.dataset.coverLoaded!=='1') {
-        cover.textContent='♫';
-        io.observe(cover);
-      }
-    });
-  }
-
-  // Cada biblioteca mantiene su propio IntersectionObserver.
-  const priorRenderSongs=renderSongs;
-  renderSongs=function(){
-    priorRenderSongs();
-    observeGrid('song-grid');
-  };
-  const priorRenderGeneral=renderGeneralLibrary;
-  renderGeneralLibrary=function(){
-    priorRenderGeneral();
-    observeGrid('general-song-grid');
-  };
-
-  // Inicializa también si la vista ya está montada cuando se ejecuta este parche.
-  function scan(){
-    observeGrid('song-grid');
-    observeGrid('general-song-grid');
-  }
-  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',scan,{once:true});
-  else scan();
-  setTimeout(scan,300);
-  setTimeout(scan,1200);
-
-  // Al abrir/reproducir una canción, pinta la portada en el reproductor.
-  const priorPlay=playSong;
-  playSong=function(i){
-    priorPlay(i);
-    const song=songs[i];
-    if(!song || !song.cover_path) return;
-    coverUrl(song).then(url=>{
-      if(songs[currentIndex]?.id!==song.id) return;
-      paint($('player-cover'),url);
-      paint($('full-cover'),url);
-      const mini=$('mini-cover');
-      if(mini) paint(mini,url);
-    }).catch(err=>console.warn('[Portadas] reproductor:',err));
-  };
 })();
