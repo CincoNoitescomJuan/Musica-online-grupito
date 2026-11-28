@@ -1594,3 +1594,90 @@ document.addEventListener('visibilitychange',()=>{
     if('mediaSession'in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:song.title,artist:song.artist||'',album:'ROLEPLAY MUSIC',artwork:url?[{src:url,sizes:'512x512',type:'image/jpeg'}]:[]});
   }).catch(err=>console.warn('No se pudo cargar portada del reproductor:',err));};
 })();
+
+/* ===== FIX DEFINITIVO PORTADAS + CACHE URL TEMPORALES ===== */
+(function(){
+  // Mantener URLs firmadas en los objetos de canciones cuando se refresca la lista.
+  const rpmAudioSticky = window.__rpmAudioSticky || (window.__rpmAudioSticky = new Map());
+  const rpmCoverSticky = window.__rpmCoverSticky || (window.__rpmCoverSticky = new Map());
+  const rpmCoverPending = window.__rpmCoverPending || (window.__rpmCoverPending = new Map());
+  const rpmAudioPending = window.__rpmAudioPending || (window.__rpmAudioPending = new Map());
+  const TTL = 55 * 60 * 1000;
+
+  const oldRefreshSongs = refreshSongs;
+  refreshSongs = async function(){
+    const oldById = new Map(songs.map(s=>[s.id,s]));
+    await oldRefreshSongs();
+    songs.forEach(s=>{
+      const old=oldById.get(s.id);
+      if(old){ if(old.audioUrl)s.audioUrl=old.audioUrl; if(old.coverUrl)s.coverUrl=old.coverUrl; }
+      const a=rpmAudioSticky.get(s.id); if(a&&a.expires>Date.now())s.audioUrl=a.url;
+      const c=rpmCoverSticky.get(s.id); if(c&&c.expires>Date.now())s.coverUrl=c.url;
+    });
+    if(typeof renderGeneralLibrary==='function')renderGeneralLibrary();
+    if(typeof renderSongs==='function')renderSongs();
+  };
+
+  async function stickyCover(song){
+    if(!song?.cover_path)return '';
+    const cached=rpmCoverSticky.get(song.id);
+    if(cached&&cached.expires>Date.now()){song.coverUrl=cached.url;return cached.url;}
+    if(rpmCoverPending.has(song.id))return rpmCoverPending.get(song.id);
+    const req=signedUrl('roleplay-covers',song.cover_path).then(url=>{
+      rpmCoverSticky.set(song.id,{url,expires:Date.now()+TTL});song.coverUrl=url;return url;
+    }).finally(()=>rpmCoverPending.delete(song.id));
+    rpmCoverPending.set(song.id,req);return req;
+  }
+  async function stickyAudio(song,force=false){
+    if(!song?.audio_path)throw new Error('No se encuentra el archivo de audio.');
+    const cached=rpmAudioSticky.get(song.id);
+    if(!force&&cached&&cached.expires>Date.now()+3*60*1000){song.audioUrl=cached.url;return cached.url;}
+    if(!force&&rpmAudioPending.has(song.id))return rpmAudioPending.get(song.id);
+    const req=db.storage.from('roleplay-audio').createSignedUrl(song.audio_path,3600).then(({data,error})=>{
+      if(error)throw error;const url=data.signedUrl;rpmAudioSticky.set(song.id,{url,expires:Date.now()+TTL});song.audioUrl=url;return url;
+    }).finally(()=>rpmAudioPending.delete(song.id));
+    rpmAudioPending.set(song.id,req);return req;
+  }
+  window.rpmFreshAudioUrl=stickyAudio;
+
+  // Observer independiente para cada biblioteca; nunca desconecta la otra.
+  const observers=new Map();
+  function apply(el,url){if(!el||!url)return;el.style.backgroundImage=`url("${url}")`;el.style.backgroundSize='cover';el.style.backgroundPosition='center';el.textContent='';}
+  function observeGrid(id){
+    const grid=$(id);if(!grid)return;
+    observers.get(id)?.disconnect();
+    const obs=new IntersectionObserver(entries=>entries.forEach(entry=>{
+      if(!entry.isIntersecting)return;obs.unobserve(entry.target);
+      const song=songs.find(s=>s.id===entry.target.dataset.songId);if(!song)return;
+      stickyCover(song).then(url=>apply(entry.target,url)).catch(err=>console.warn('Portada:',err));
+    }),{root:null,rootMargin:'300px',threshold:0});
+    observers.set(id,obs);
+    grid.querySelectorAll('.song-card').forEach(card=>{
+      const cover=card.querySelector('.song-cover');if(!cover)return;
+      const idSong=card.dataset.songId||cover.dataset.songId;
+      if(idSong)cover.dataset.songId=idSong;
+      const song=songs.find(s=>s.id===idSong);if(!song?.cover_path)return;
+      if(song.coverUrl)apply(cover,song.coverUrl);else{cover.textContent='♫';obs.observe(cover);}
+    });
+  }
+  const renderSongsOld=renderSongs;
+  renderSongs=function(){renderSongsOld();observeGrid('song-grid');};
+  if(typeof renderGeneralLibrary==='function'){
+    const renderGeneralOld=renderGeneralLibrary;
+    renderGeneralLibrary=function(){renderGeneralOld();observeGrid('general-song-grid');};
+  }
+
+  // Al iniciar reproducción, reutilizar la URL temporal guardada y mantenerla en el objeto canción.
+  const playOld=playSong;
+  playSong=function(i){
+    const song=songs[i];if(!song)return;
+    const cache=rpmAudioSticky.get(song.id);
+    if(cache&&cache.expires>Date.now()+3*60*1000)song.audioUrl=cache.url;
+    if(song.cover_path)stickyCover(song).then(url=>{
+      if(songs[currentIndex]?.id===song.id){apply($('player-cover'),url);apply($('full-cover'),url);const mini=$('mini-cover');if(mini)apply(mini,url);}
+    }).catch(()=>{});
+    playOld(i);
+  };
+
+  setTimeout(()=>{observeGrid('song-grid');observeGrid('general-song-grid');},250);
+})();
