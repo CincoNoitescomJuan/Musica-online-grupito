@@ -15,10 +15,33 @@ $('profile-form').onsubmit=async e=>{e.preventDefault();const username=$('profil
 const R2_WORKER=(CONFIG.r2WorkerUrl||'https://roleplay-music-storage.davisete17.workers.dev').replace(/\/$/,'');
 function isR2Path(path){return typeof path==='string'&&path.startsWith('r2:');}
 function r2Key(path){return String(path||'').replace(/^r2:/,'').replace(/^\//,'');}
-async function mediaUrl(bucket,path){if(!path)return'';if(isR2Path(path)){const key=r2Key(path);return `${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`;}const {data,error}=await db.storage.from(bucket).createSignedUrl(path,3600);if(error)throw error;return data.signedUrl;}
+async function mediaUrl(bucket,path){
+ if(!path)return'';
+ if(isR2Path(path)){const key=r2Key(path);return `${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`;}
+ // Compatibilidad temporal con archivos antiguos que aún no se han migrado.
+ const {data,error}=await db.storage.from(bucket).createSignedUrl(path,3600);
+ if(error)throw error;
+ return data.signedUrl;
+}
 async function signedUrl(bucket,path){return mediaUrl(bucket,path);}
-async function uploadMedia(bucket,file,key){if(!session?.access_token)throw new Error('Tu sesión ha caducado. Vuelve a entrar.');const folder=bucket==='roleplay-audio'?'songs':'covers';const ext=(file.name.split('.').pop()||'bin').toLowerCase().replace(/[^a-z0-9]/g,'')||'bin';const safeKey=key||`${folder}/${session.user.id}/${crypto.randomUUID()}.${ext}`;const response=await fetch(`${R2_WORKER}/${safeKey.split('/').map(encodeURIComponent).join('/')}`,{method:'PUT',headers:{Authorization:`Bearer ${session.access_token}`,'Content-Type':file.type|| (bucket==='roleplay-audio'?'audio/mpeg':'application/octet-stream')},body:file});if(!response.ok){let detail='';try{detail=await response.text();}catch{}throw new Error(`R2 upload (${response.status}): ${detail||response.statusText}`);}return `r2:${safeKey}`;}
-async function deleteMedia(bucket,path){if(!path)return;if(isR2Path(path)){try{const key=r2Key(path);const response=await fetch(`${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`,{method:'DELETE',headers:{Authorization:`Bearer ${session?.access_token||''}`}});if(!response.ok)throw new Error(await response.text()||`HTTP ${response.status}`);}catch(err){console.warn('No se pudo borrar el archivo de R2 (puede quedar huérfano):',err);return;}return;}try{const {error}=await db.storage.from(bucket).remove([path]);if(error)console.warn('No se pudo eliminar archivo legado de Supabase:',error);}catch(err){console.warn(err);}}
+async function uploadMedia(bucket,file,key){
+ if(!session?.access_token)throw new Error('Tu sesión ha caducado. Vuelve a entrar.');
+ const folder=bucket==='roleplay-audio'?'songs':'covers';
+ const ext=(file.name.split('.').pop()||'bin').toLowerCase().replace(/[^a-z0-9]/g,'')||'bin';
+ const safeKey=key||`${folder}/${session.user.id}/${crypto.randomUUID()}.${ext}`;
+ if(!/^(songs|covers)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(safeKey))throw new Error('Ruta de archivo no válida.');
+ const response=await fetch(`${R2_WORKER}/${safeKey.split('/').map(encodeURIComponent).join('/')}`,{method:'PUT',headers:{Authorization:`Bearer ${session.access_token}`,'Content-Type':file.type||(bucket==='roleplay-audio'?'audio/mpeg':'application/octet-stream')},body:file});
+ if(!response.ok){let detail='';try{detail=await response.text();}catch{}throw new Error(`Cloudflare R2 (${response.status}): ${detail||response.statusText}`);}
+ return `r2:${safeKey}`;
+}
+async function deleteMedia(bucket,path){
+ if(!path)return;
+ if(!isR2Path(path)){console.info('Archivo antiguo de Supabase: no se elimina automáticamente.');return;}
+ if(!session?.access_token)throw new Error('Tu sesión ha caducado. Vuelve a entrar.');
+ const key=r2Key(path);
+ const response=await fetch(`${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`,{method:'DELETE',headers:{Authorization:`Bearer ${session.access_token}`}});
+ if(!response.ok&&response.status!==404){let detail='';try{detail=await response.text();}catch{}throw new Error(`Cloudflare R2 delete (${response.status}): ${detail||response.statusText}`);}
+}
 
 function safeDownloadName(value){return String(value||'cancion').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9 _.-]/g,'').trim().replace(/[ .]+/g,'_').slice(0,90)||'cancion';}
 async function downloadSong(song,button){
@@ -26,7 +49,7 @@ async function downloadSong(song,button){
  const original=button?.textContent;
  if(button){button.disabled=true;button.textContent='Preparando…';}
  try{
-   const ext=(String(song.audio_path).split('.').pop()||'mp3').split('?')[0].replace(/[^a-zA-Z0-9]/g,'')||'mp3';
+   const ext=(String(song.audio_path).replace(/^r2:/,'').split('.').pop()||'mp3').split('?')[0].replace(/[^a-zA-Z0-9]/g,'')||'mp3';
    const filename=`${safeDownloadName(song.title)}${song.artist?' - '+safeDownloadName(song.artist):''}.${ext}`;
    const url=await mediaUrl('roleplay-audio',song.audio_path);
    const response=await fetch(url);
