@@ -12,7 +12,68 @@ async function ensureIdentity(){const {data:{session:s},error}=await db.auth.get
 async function loadProfile(){const {data,error}=await db.from('profiles').select('id,username,role').eq('id',session.user.id).maybeSingle();if(error)throw error;if(!data){const {data:d,error:e}=await db.from('profiles').insert({id:session.user.id,username:localStorage.getItem('roleplay_music_username')||'Aventurero'}).select().single();if(e)throw e;profile=d;}else profile=data;localStorage.setItem('roleplay_music_username',profile.username);}
 $('identity-form').onsubmit=async e=>{e.preventDefault();const name=$('first-name').value.trim();if(name.length<2||name.length>30)return toast('El nombre debe tener entre 2 y 30 caracteres.',true);$('enter-button').disabled=true;try{localStorage.setItem('roleplay_music_username',name);await ensureIdentity();await loadProfile();if(profile.username==='Aventurero'){const {data,error}=await db.from('profiles').update({username:name}).eq('id',session.user.id).select().single();if(!error)profile=data;}updateIdentity();await loadAll();toast(`¡Bienvenido, ${profile.username}!`);}catch(err){toast(err.message,true);}finally{$('enter-button').disabled=false;}};
 $('profile-form').onsubmit=async e=>{e.preventDefault();const username=$('profile-name').value.trim();if(username.length<2||username.length>30)return toast('El nombre debe tener entre 2 y 30 caracteres.',true);$('save-profile').disabled=true;try{const {data,error}=await db.from('profiles').update({username}).eq('id',session.user.id).select().single();if(error)throw error;profile=data;localStorage.setItem('roleplay_music_username',username);updateIdentity();toast('Nombre actualizado.');}catch(err){toast(err.message,true);}finally{$('save-profile').disabled=false;}};
-async function signedUrl(bucket,path){if(!path)return'';const {data,error}=await db.storage.from(bucket).createSignedUrl(path,3600);if(error)throw error;return data.signedUrl;}
+const signedUrlCache = new Map();
+const signedUrlPending = new Map();
+
+const SIGNED_URL_CACHE_MAX = 300;
+const SIGNED_URL_CACHE_TTL = 55 * 60 * 1000;
+
+async function signedUrl(bucket, path) {
+  if (!path) return '';
+
+  const key = `${bucket}:${path}`;
+  const now = Date.now();
+
+  // 1. Reutilizar una URL almacenada
+  const cached = signedUrlCache.get(key);
+
+  if (cached && cached.expires > now) {
+    // La ponemos al final para mantener el orden LRU
+    signedUrlCache.delete(key);
+    signedUrlCache.set(key, cached);
+    return cached.url;
+  }
+
+  if (cached) {
+    signedUrlCache.delete(key);
+  }
+
+  // 2. Si ya se está solicitando esta URL, reutilizar la petición
+  if (signedUrlPending.has(key)) {
+    return signedUrlPending.get(key);
+  }
+
+  // 3. Crear la petición únicamente si hace falta
+  const request = (async () => {
+    const { data, error } = await db.storage
+      .from(bucket)
+      .createSignedUrl(path, 3600);
+
+    if (error) throw error;
+
+    // Guardar en caché
+    signedUrlCache.set(key, {
+      url: data.signedUrl,
+      expires: Date.now() + SIGNED_URL_CACHE_TTL
+    });
+
+    // Limitar el tamaño de la caché
+    while (signedUrlCache.size > SIGNED_URL_CACHE_MAX) {
+      const oldestKey = signedUrlCache.keys().next().value;
+      signedUrlCache.delete(oldestKey);
+    }
+
+    return data.signedUrl;
+  })();
+
+  signedUrlPending.set(key, request);
+
+  try {
+    return await request;
+  } finally {
+    signedUrlPending.delete(key);
+  }
+}
 function safeDownloadName(value){return String(value||'cancion').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9 _.-]/g,'').trim().replace(/[ .]+/g,'_').slice(0,90)||'cancion';}
 async function downloadSong(song,button){
  if(!song?.audio_path)return toast('No se encuentra el archivo de audio.',true);
@@ -35,8 +96,40 @@ async function downloadSong(song,button){
 }
 
 async function loadAll(){await Promise.all([refreshCampaigns(),refreshSongs()]);}
-async function refreshCampaigns(){const {data,error}=await db.from('campaigns').select('id,name,description,cover_path,created_by,created_at').order('name');if(error)throw error;campaigns=await Promise.all((data||[]).map(async c=>({...c,coverUrl:await signedUrl('roleplay-covers',c.cover_path)})));renderCampaigns();populateCampaignSelect();}
-async function refreshSongs(){const {data,error}=await db.from('songs').select('id,title,artist,campaign,campaign_id,description,lyrics,lyrics_timed,audio_path,cover_path,created_by,created_at').order('created_at',{ascending:false});if(error)throw error;songs=await Promise.all((data||[]).map(async s=>({...s,audioUrl:await signedUrl('roleplay-audio',s.audio_path),coverUrl:await signedUrl('roleplay-covers',s.cover_path)})));renderSongs();}
+async function refreshCampaigns(){
+
+  const {data,error}=await db.from('campaigns')
+    .select('id,name,description,cover_path,created_by,created_at')
+    .order('name');
+
+  if(error)throw error;
+
+  campaigns=(data||[]).map(c=>({
+    ...c,
+    coverUrl:''
+  }));
+
+  renderCampaigns();
+  populateCampaignSelect();
+}
+async function refreshSongs(){
+  const {data,error}=await db.from('songs')
+    .select('id,title,artist,campaign,campaign_id,description,audio_path,cover_path,created_by,created_at')
+    .order('created_at',{ascending:false});
+
+  if(error)throw error;
+
+  songs = (data || []).map(s => ({
+  ...s,
+  lyrics: null,
+  lyrics_timed: null,
+  lyricsLoaded: false,
+  audioUrl: '',
+  coverUrl: ''
+}));
+
+renderSongs();
+}
 function renderSongs(){const list=currentCampaignFilter?songs.filter(s=>s.campaign_id===currentCampaignFilter):songs;$('library-heading').textContent=currentCampaignFilter?(campaigns.find(c=>c.id===currentCampaignFilter)?.name||'Campaña'):'Biblioteca general';$('song-count').textContent=`${list.length} ${list.length===1?'canción':'canciones'}`;const grid=$('song-grid');grid.innerHTML='';if(!list.length){grid.innerHTML=`<div class="empty-state"><div class="empty-icon">♫</div><h3>${currentCampaignFilter?'Esta campaña aún no tiene música':'Todavía no hay canciones'}</h3><p>${currentCampaignFilter?'Añadid canciones a esta campaña desde el formulario de subida.':'Las canciones de todas las campañas aparecerán aquí.'}</p><button class="secondary-button" id="empty-add">＋ Añadir canción</button></div>`;$('empty-add').onclick=()=>showView('upload');return;}list.forEach(song=>{const i=songs.findIndex(s=>s.id===song.id),card=document.createElement('article');card.className='song-card';const cover=document.createElement('div');cover.className='song-cover';if(song.coverUrl){cover.style.backgroundImage=`url("${song.coverUrl}")`;cover.style.backgroundSize='cover';cover.textContent='';}else cover.textContent='♫';const h=document.createElement('h3');h.textContent=song.title;const p=document.createElement('p');p.textContent=[song.artist,campaigns.find(c=>c.id===song.campaign_id)?.name].filter(Boolean).join(' · ')||song.description||'Canción de rol';const actions=document.createElement('div');actions.className='song-card-actions';const play=document.createElement('button');play.className='primary-button';play.textContent='▶ Escuchar';play.onclick=ev=>{ev.stopPropagation();playSong(i);};const add=document.createElement('button');add.className='secondary-button';add.textContent='＋ Cola';add.onclick=ev=>{ev.stopPropagation();queueAdd(song.id);};actions.append(play,add);card.append(cover,h,p,actions);card.onclick=()=>{playSong(i);};if(profile?.role==='admin'){const del=document.createElement('button');del.className='card-delete';del.textContent='Eliminar';del.onclick=async ev=>{ev.stopPropagation();await deleteSong(song);};card.append(del);}grid.append(card);});}
 function renderCampaigns(){const grid=$('campaign-grid');grid.innerHTML='';campaigns.forEach(c=>{const card=document.createElement('article');card.className='campaign-card';const art=document.createElement('div');art.className='campaign-cover';if(c.coverUrl){art.style.backgroundImage=`url("${c.coverUrl}")`;art.style.backgroundSize='cover';}else art.textContent='▣';const h=document.createElement('h3');h.textContent=c.name;const p=document.createElement('p');p.textContent=c.description||`${songs.filter(s=>s.campaign_id===c.id).length} canciones`;const b=document.createElement('button');b.className='secondary-button';b.textContent='Abrir campaña';b.onclick=()=>{currentCampaignFilter=c.id;showView('library');renderSongs();};card.append(art,h,p,b);grid.append(card);});if(!campaigns.length)grid.innerHTML='<div class="empty-state"><div class="empty-icon">▣</div><h3>Todavía no hay campañas</h3><p>Cread una carpeta para reunir la música de cada aventura.</p></div>';}
 function populateCampaignSelect(){const select=$('song-campaign-id');const selected=select.value;select.innerHTML='<option value="">Sin campaña</option>'+campaigns.map(c=>`<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');if(campaigns.some(c=>c.id===selected))select.value=selected;}
@@ -156,8 +249,15 @@ async function applyRemoteRoomState(state){
  const song=roomSongById(state.current_song_id);
  if(!song){if(currentIndex>=0&&activeRoom){audio.pause();}$('room-song-title').textContent='Esperando canción';$('room-song-artist').textContent='Elige una canción de la lista';$('room-cover').style.backgroundImage='';$('room-cover').textContent='♫';return;}
  const needsSource=audio.dataset.roomSongId!==song.id;
- roomApplyingRemote=true;
- if(needsSource){audio.src=song.audioUrl;audio.dataset.roomSongId=song.id;currentIndex=songs.findIndex(s=>s.id===song.id);syncPlayerDisplay(song);}
+roomApplyingRemote=true;
+
+if(needsSource){
+  const roomAudioUrl=await window.rpmFreshAudioUrl(song);
+  audio.src=roomAudioUrl;
+  audio.dataset.roomSongId=song.id;
+  currentIndex=songs.findIndex(s=>s.id===song.id);
+  syncPlayerDisplay(song);
+}
  const elapsed=state.is_playing?Math.max(0,(Date.now()-new Date(state.updated_at).getTime())/1000):0;
  const target=Math.max(0,Number(state.position_seconds||0)+elapsed);
  if(Number.isFinite(audio.duration)&&Math.abs(audio.currentTime-target)>1.35)audio.currentTime=Math.min(target,audio.duration||target);
@@ -725,6 +825,7 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
     song.audioUrl=data.signedUrl;
     return data.signedUrl;
   }
+  window.rpmFreshAudioUrl = freshAudioUrl;
   async function prefetchNextAudio(index){
     if(activeRoom || !Array.isArray(personalQueue) || !personalQueue.length) return;
     const currentId=songs[index]?.id;
@@ -953,7 +1054,7 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
   'use strict';
   const search=$('rpm-global-search'), sort=$('rpm-sort');
   if(!search || !sort) return;
-  let query='', sortMode='recent', liveRefreshTimer=null, lastLiveRefresh=0;
+ let query='', sortMode='recent', searchRefreshTimer=null, lastLiveRefresh=0;
   const catalogGrids=()=>[$('song-grid'),$('general-song-grid')].filter(Boolean);
   const campaignGrid=$('campaign-grid');
   const norm=value=>String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('es');
@@ -1033,23 +1134,126 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
 
   // Realtime opcional para biblioteca/campañas. Si las tablas no están en la
   // publicación Realtime del proyecto, la app sigue funcionando con normalidad.
-  function scheduleLiveRefresh(){
-    if(liveRefreshTimer)clearTimeout(liveRefreshTimer);
-    liveRefreshTimer=setTimeout(async()=>{
-      const now=Date.now();if(now-lastLiveRefresh<1200)return;lastLiveRefresh=now;
-      try{await loadAll();applySearch();}catch(err){console.debug('Actualización de biblioteca no disponible:',err);}
-    },450);
-  }
-  let libraryRealtimeChannel=null;
-  function startLibraryRealtime(){
-    if(!db||libraryRealtimeChannel)return;
+  // ===== REALTIME OPTIMIZADO =====
+
+// ===== REALTIME OPTIMIZADO =====
+
+let libraryRealtimeChannel = null;
+let songsDirty = false;
+let campaignsDirty = false;
+let liveRefreshTimer = null;
+
+function scheduleLiveRefresh(table){
+
+  if(table === 'songs') songsDirty = true;
+  if(table === 'campaigns') campaignsDirty = true;
+
+  // Si la pestaña está oculta, esperamos a que vuelva a abrirse
+  if(document.visibilityState !== 'visible') return;
+
+  if(liveRefreshTimer) clearTimeout(liveRefreshTimer);
+
+  liveRefreshTimer = setTimeout(async()=>{
+
+    liveRefreshTimer = null;
+
+    const refreshSongsNow = songsDirty;
+    const refreshCampaignsNow = campaignsDirty;
+
+    songsDirty = false;
+    campaignsDirty = false;
+
     try{
-      libraryRealtimeChannel=db.channel('rpm-v5-library-live')
-        .on('postgres_changes',{event:'*',schema:'public',table:'songs'},scheduleLiveRefresh)
-        .on('postgres_changes',{event:'*',schema:'public',table:'campaigns'},scheduleLiveRefresh)
-        .subscribe(status=>{if(status==='SUBSCRIBED')console.info('ROLEPLAY MUSIC: biblioteca en directo');});
-    }catch(err){console.debug('Realtime de biblioteca no disponible:',err);}
+
+      const tasks = [];
+
+      if(refreshSongsNow){
+        tasks.push(refreshSongs());
+      }
+
+      if(refreshCampaignsNow){
+        tasks.push(refreshCampaigns());
+      }
+
+      await Promise.all(tasks);
+
+      if(refreshCampaignsNow && !refreshSongsNow){
+        renderSongs();
+      }
+
+      if(typeof applySearch === 'function'){
+        applySearch();
+      }
+
+    }catch(err){
+
+      console.debug('Actualización en directo no disponible:',err);
+
+      if(refreshSongsNow) songsDirty = true;
+      if(refreshCampaignsNow) campaignsDirty = true;
+
+    }
+
+  },500);
+}
+
+function startLibraryRealtime(){
+
+  if(!db || libraryRealtimeChannel) return;
+
+  try{
+
+    libraryRealtimeChannel = db.channel('rpm-v5-library-live')
+
+      .on(
+        'postgres_changes',
+        {
+          event:'*',
+          schema:'public',
+          table:'songs'
+        },
+        ()=>scheduleLiveRefresh('songs')
+      )
+
+      .on(
+        'postgres_changes',
+        {
+          event:'*',
+          schema:'public',
+          table:'campaigns'
+        },
+        ()=>scheduleLiveRefresh('campaigns')
+      )
+
+      .subscribe(status=>{
+
+        if(status === 'SUBSCRIBED'){
+          console.info('ROLEPLAY MUSIC: biblioteca en directo');
+        }
+
+      });
+
+  }catch(err){
+
+    console.debug('Realtime de biblioteca no disponible:',err);
+
   }
+
+}
+
+document.addEventListener('visibilitychange',()=>{
+
+  if(document.visibilityState !== 'visible') return;
+
+  if(songsDirty){
+    scheduleLiveRefresh('songs');
+  }
+
+  if(campaignsDirty){
+    scheduleLiveRefresh('campaigns');
+  }
+
+});
   if(db){
     db.auth.getSession().then(({data})=>{if(data?.session)startLibraryRealtime();}).catch(()=>{});
     db.auth.onAuthStateChange((_event,nextSession)=>{if(nextSession)startLibraryRealtime();});
@@ -1066,4 +1270,284 @@ const rpmBaseRefreshSongs=refreshSongs;refreshSongs=async function(){await rpmBa
   if(typeof baseNavigate==='function')window.navigateView=function(v,push=true){baseNavigate(v,push);if(v==='library'||v==='general-library'||v==='campaigns')applySearch();};
   window.addEventListener('pageshow',()=>{applySearch();});
   refreshCatalog();
+})();
+/* ===== CARGA DE LETRAS BAJO DEMANDA ===== */
+(function(){
+  const lyricsPending = new Map();
+
+  async function loadSongLyrics(song){
+    if(!song || song.lyricsLoaded) return song;
+
+    // Evita solicitudes duplicadas si varias partes de la app
+    // intentan cargar la letra de la misma canción.
+    if(lyricsPending.has(song.id)){
+      return lyricsPending.get(song.id);
+    }
+
+    const request = (async()=>{
+      const {data,error}=await db.from('songs')
+        .select('lyrics,lyrics_timed')
+        .eq('id',song.id)
+        .single();
+
+      if(error) throw error;
+
+      song.lyrics=data?.lyrics||null;
+      song.lyrics_timed=data?.lyrics_timed||null;
+      song.lyricsLoaded=true;
+
+      return song;
+    })();
+
+    lyricsPending.set(song.id,request);
+
+    try{
+      return await request;
+    }finally{
+      lyricsPending.delete(song.id);
+    }
+  }
+
+  // Karaoke del reproductor personal
+  const originalRenderKaraoke = renderKaraoke;
+
+  renderKaraoke = function(){
+    const song=songs[currentIndex];
+
+    if(!song){
+      originalRenderKaraoke();
+      return;
+    }
+
+    if(song.lyricsLoaded){
+      originalRenderKaraoke();
+      return;
+    }
+
+    $('karaoke-lines').innerHTML=
+      '<p class="karaoke-placeholder">Cargando letra…</p>';
+
+    loadSongLyrics(song)
+      .then(()=>{
+        // Solo actualizar si sigue siendo la canción actual
+        if(songs[currentIndex]?.id===song.id){
+          originalRenderKaraoke();
+        }
+      })
+      .catch(err=>{
+        console.warn('No se pudo cargar la letra:',err);
+
+        if(songs[currentIndex]?.id===song.id){
+          $('karaoke-lines').innerHTML=
+            '<p class="karaoke-placeholder">No se pudo cargar la letra.</p>';
+        }
+      });
+  };
+
+  // Karaoke de salas sincronizadas
+  const originalRenderRoomKaraoke = renderRoomKaraoke;
+
+  renderRoomKaraoke = function(song){
+    if(!song){
+      originalRenderRoomKaraoke(song);
+      return;
+    }
+
+    if(song.lyricsLoaded){
+      originalRenderRoomKaraoke(song);
+      return;
+    }
+
+    $('karaoke-lines').innerHTML=
+      '<p class="karaoke-placeholder">Cargando letra…</p>';
+
+    loadSongLyrics(song)
+      .then(()=>{
+        if(activeRoom && currentRoomSong()?.id===song.id){
+          originalRenderRoomKaraoke(song);
+        }
+      })
+      .catch(err=>{
+        console.warn('No se pudo cargar la letra de la sala:',err);
+
+        if(activeRoom && currentRoomSong()?.id===song.id){
+          $('karaoke-lines').innerHTML=
+            '<p class="karaoke-placeholder">No se pudo cargar la letra.</p>';
+        }
+      });
+  };
+
+})();
+/* ===== PORTADAS BAJO DEMANDA ===== */
+(function(){
+
+  if(!('IntersectionObserver' in window)) return;
+
+  const originalRenderSongs = renderSongs;
+  let coverObserver = null;
+
+  function setupLazyCovers(){
+
+    if(coverObserver){
+      coverObserver.disconnect();
+    }
+
+    coverObserver = new IntersectionObserver(entries=>{
+      entries.forEach(entry=>{
+        if(!entry.isIntersecting) return;
+
+        const cover = entry.target;
+        coverObserver.unobserve(cover);
+
+        const songId = cover.dataset.songId;
+        const song = songs.find(s=>s.id===songId);
+
+        if(!song || !song.cover_path) return;
+
+        if(song.coverUrl){
+          cover.style.backgroundImage=`url("${song.coverUrl}")`;
+          cover.style.backgroundSize='cover';
+          cover.textContent='';
+          return;
+        }
+
+        signedUrl('roleplay-covers',song.cover_path)
+          .then(url=>{
+            song.coverUrl=url;
+
+            cover.style.backgroundImage=`url("${url}")`;
+            cover.style.backgroundSize='cover';
+            cover.textContent='';
+          })
+          .catch(error=>{
+            console.warn('No se pudo cargar la portada:',error);
+          });
+      });
+    },{
+      root:null,
+      rootMargin:'200px',
+      threshold:0
+    });
+
+    const list=currentCampaignFilter
+      ? songs.filter(s=>s.campaign_id===currentCampaignFilter)
+      : songs;
+
+    const cards=[...$('song-grid').children]
+      .filter(el=>el.classList.contains('song-card'));
+
+    cards.forEach((card,index)=>{
+      const song=list[index];
+      const cover=card.querySelector('.song-cover');
+
+      if(!song || !cover || !song.cover_path) return;
+
+      cover.dataset.songId=song.id;
+
+      if(song.coverUrl){
+        cover.style.backgroundImage=`url("${song.coverUrl}")`;
+        cover.style.backgroundSize='cover';
+        cover.textContent='';
+      }else{
+        cover.textContent='♫';
+        coverObserver.observe(cover);
+      }
+    });
+  }
+
+  renderSongs=function(){
+    originalRenderSongs();
+    setupLazyCovers();
+  };
+
+})();
+/* ===== PORTADAS DE CAMPAÑAS BAJO DEMANDA ===== */
+(function(){
+
+  if(!('IntersectionObserver' in window)) return;
+
+  let campaignCoverObserver=null;
+
+  function observeCampaignCovers(){
+
+    if(campaignCoverObserver){
+      campaignCoverObserver.disconnect();
+    }
+
+    campaignCoverObserver=new IntersectionObserver(entries=>{
+
+      entries.forEach(entry=>{
+
+        if(!entry.isIntersecting)return;
+
+        const cover=entry.target;
+
+        campaignCoverObserver.unobserve(cover);
+
+        const campaignId=cover.dataset.campaignId;
+        const campaign=campaigns.find(c=>c.id===campaignId);
+
+        if(!campaign || !campaign.cover_path)return;
+
+        if(campaign.coverUrl){
+          cover.style.backgroundImage=`url("${campaign.coverUrl}")`;
+          cover.style.backgroundSize='cover';
+          cover.textContent='';
+          return;
+        }
+
+        signedUrl('roleplay-covers',campaign.cover_path)
+          .then(url=>{
+
+            campaign.coverUrl=url;
+
+            cover.style.backgroundImage=`url("${url}")`;
+            cover.style.backgroundSize='cover';
+            cover.textContent='';
+
+          })
+          .catch(error=>{
+            console.warn('No se pudo cargar la portada de campaña:',error);
+          });
+
+      });
+
+    },{
+      root:null,
+      rootMargin:'200px',
+      threshold:0
+    });
+
+    const cards=[...$('campaign-grid').children]
+      .filter(el=>el.classList.contains('campaign-card'));
+
+    cards.forEach((card,index)=>{
+
+      const campaign=campaigns[index];
+      const cover=card.querySelector('.campaign-cover');
+
+      if(!campaign || !cover || !campaign.cover_path)return;
+
+      cover.dataset.campaignId=campaign.id;
+
+      if(campaign.coverUrl){
+        cover.style.backgroundImage=`url("${campaign.coverUrl}")`;
+        cover.style.backgroundSize='cover';
+        cover.textContent='';
+      }else{
+        cover.textContent='▣';
+        campaignCoverObserver.observe(cover);
+      }
+
+    });
+
+  }
+
+  const originalRenderCampaigns=renderCampaigns;
+
+  renderCampaigns=function(){
+    originalRenderCampaigns();
+    observeCampaignCovers();
+  };
+
 })();
