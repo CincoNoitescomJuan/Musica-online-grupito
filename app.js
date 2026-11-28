@@ -18,10 +18,8 @@ function r2Key(path){return String(path||'').replace(/^r2:/,'').replace(/^\//,''
 async function mediaUrl(bucket,path){
  if(!path)return'';
  if(isR2Path(path)){const key=r2Key(path);return `${R2_WORKER}/${key.split('/').map(encodeURIComponent).join('/')}`;}
- // Compatibilidad temporal con archivos antiguos que aún no se han migrado.
- const {data,error}=await db.storage.from(bucket).createSignedUrl(path,3600);
- if(error)throw error;
- return data.signedUrl;
+ // Modo R2 estricto: no solicitar archivos a Supabase Storage.
+ throw new Error(`Archivo pendiente de migrar a Cloudflare R2 (${bucket}).`);
 }
 async function signedUrl(bucket,path){return mediaUrl(bucket,path);}
 async function uploadMedia(bucket,file,key){
