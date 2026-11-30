@@ -296,3 +296,24 @@ button{ -webkit-tap-highlight-color:transparent }
 }
 @media(max-width:390px){.nav-item{min-width:48px}.nav-item span{font-size:7px}.song-grid,.campaign-grid{gap:8px}.player-bar .control-buttons{gap:1px}.player-bar .control-buttons button{min-width:26px}.now-playing strong,.now-playing span{max-width:calc(100vw - 190px)}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{animation:none!important;transition:none!important}}
+
+/* FIX: El reproductor no debe quedar debajo de la barra lateral */
+@media (min-width: 1001px) {
+  .player-bar {
+    left: 258px;
+  }
+}
+
+/* Tablet / ventanas medianas */
+@media (min-width: 761px) and (max-width: 1000px) {
+  .player-bar {
+    left: 220px;
+  }
+}
+
+/* Móvil: el reproductor vuelve a ocupar todo el ancho */
+@media (max-width: 760px) {
+  .player-bar {
+    left: 0;
+  }
+}
